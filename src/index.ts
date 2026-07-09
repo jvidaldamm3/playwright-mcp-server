@@ -23,8 +23,10 @@ import { chromium, Browser, BrowserContext, Page } from "playwright";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
-import { execSync, execFileSync, execFile } from "child_process";
+import { execSync, execFileSync, execFile, spawn } from "child_process";
+import type { ChildProcess } from "child_process";
 import { promisify } from "util";
+import { pathToFileURL } from "url";
 
 const execFileAsync = promisify(execFile);
 
@@ -327,6 +329,221 @@ function convertVideo(
   });
 }
 
+// ─── Virtual-time (frame-exact) rendering ───────────────────────────────────
+//
+// Unlike recordVideo (real-time screencast: frames can drop, timing drifts),
+// this freezes Chrome's clock (Emulation.setVirtualTimePolicy) and advances it
+// exactly 1/fps per frame, capturing each frame via CDP. CSS/WAAPI animations
+// ride the document timeline, so they advance in lockstep with the captures —
+// the output is frame-exact regardless of machine load.
+//
+// Two hard-won constraints (see the deterministic flags below):
+//  - page.screenshot() hangs under frozen virtual time (waits on fonts.ready);
+//    raw CDP Page.captureScreenshot doesn't.
+//  - Without --run-all-compositor-stages-before-draw the compositor never
+//    commits a frame under virtual time and captureScreenshot hangs too.
+//  - The compositor advances animations per DRAW, not per virtual-time jump:
+//    you cannot fast-forward into the middle of an animation. Scene boundaries
+//    are the only safe parallelization points (each scene restarts its own
+//    animations on activation), so parallel workers each render whole scenes.
+
+const VT_ARGS = [
+  "--no-sandbox",
+  "--disable-setuid-sandbox",
+  "--disable-dev-shm-usage",
+  "--disable-gpu",
+  "--hide-scrollbars",
+  "--force-color-profile=srgb",
+  // Deterministic rendering: fully composite every frame before draw.
+  "--run-all-compositor-stages-before-draw",
+  "--disable-new-content-rendering-timeout",
+  "--disable-background-timer-throttling",
+  "--disable-features=PaintHolding",
+];
+
+interface VirtualPage {
+  browser: Browser;
+  page: Page;
+  /** Advance the frozen virtual clock by `ms` and wait until it has elapsed. */
+  advance: (ms: number) => Promise<void>;
+  /** Capture the current frame as PNG (raw CDP — safe under frozen clock). */
+  shot: () => Promise<Buffer>;
+  /** Activate scene `i` via the page's window.__setScene hook. */
+  setScene: (i: number) => Promise<void>;
+  /** Per-scene durations (ms) from window.__dur, or null if the page has no scene API. */
+  durations: number[] | null;
+}
+
+async function bootVirtualPage(opts: {
+  url: string;
+  width: number;
+  height: number;
+  darkMode: boolean;
+  injectCss?: string;
+}): Promise<VirtualPage> {
+  const { url, width, height, darkMode, injectCss } = opts;
+  // Dedicated browser: VT_ARGS are launch-time flags that would perturb the
+  // warm browser's real-time recordings.
+  const vtBrowser = await chromium.launch({ timeout: 30000, args: VT_ARGS });
+  try {
+    const context = await vtBrowser.newContext({
+      viewport: { width, height },
+      deviceScaleFactor: 1,
+      colorScheme: darkMode ? "dark" : "light",
+    });
+    const page = await context.newPage();
+    const cdp = await context.newCDPSession(page);
+
+    let onExpired: (() => void) | null = null;
+    cdp.on("Emulation.virtualTimeBudgetExpired", () => onExpired?.());
+    const advance = (ms: number): Promise<void> =>
+      new Promise<void>((resolve, reject) => {
+        onExpired = resolve;
+        cdp
+          .send("Emulation.setVirtualTimePolicy", {
+            policy: "advance",
+            budget: ms,
+          })
+          .catch(reject);
+      });
+
+    // Freeze the clock BEFORE any content loads.
+    await cdp.send("Emulation.setVirtualTimePolicy", { policy: "pause" });
+
+    if (injectCss) {
+      // Injected pre-load: under a frozen clock, addStyleTag would hang.
+      await page.addInitScript((css: string) => {
+        const st = document.createElement("style");
+        st.textContent = css;
+        (document.head || document.documentElement).appendChild(st);
+      }, injectCss);
+    }
+
+    // waitUntil "commit" only — load/domcontentloaded are gated on the frozen
+    // clock and never fire. Small advance() nudges let the parser and inline
+    // scripts run to completion; readiness is polled from outside (Node time).
+    await page.goto(url, { waitUntil: "commit", timeout: 30000 });
+    await advance(1);
+    let ready = false;
+    for (let i = 0; i < 300 && !ready; i++) {
+      ready = await page
+        .evaluate(() => document.readyState !== "loading" && !!document.body)
+        .catch(() => false);
+      if (!ready) {
+        await advance(1);
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    }
+    if (!ready) {
+      throw new Error("Page did not become ready under virtual time.");
+    }
+
+    // Scene API (optional contract): window.__dur = per-scene ms durations,
+    // window.__setScene(i) activates scene i and restarts its animations.
+    const durations = await page.evaluate(() => {
+      const w = window as unknown as {
+        __dur?: unknown;
+        __setScene?: unknown;
+      };
+      return Array.isArray(w.__dur) && typeof w.__setScene === "function"
+        ? (w.__dur as number[])
+        : null;
+    });
+
+    const shot = async (): Promise<Buffer> => {
+      const r = await cdp.send("Page.captureScreenshot", {
+        format: "png",
+        clip: { x: 0, y: 0, width, height, scale: 1 },
+      });
+      return Buffer.from(r.data, "base64");
+    };
+    const setScene = async (i: number): Promise<void> => {
+      await page.evaluate(
+        (n) => (window as unknown as { __setScene: (i: number) => void }).__setScene(n),
+        i
+      );
+    };
+
+    return { browser: vtBrowser, page, advance, shot, setScene, durations };
+  } catch (err) {
+    await vtBrowser.close().catch(() => {});
+    throw err;
+  }
+}
+
+/** Frames per scene at `fps`, matching a continuous global timeline exactly. */
+function sceneFrameCounts(durations: number[], fps: number): number[] {
+  const frameMs = 1000 / fps;
+  const starts = durations.reduce<number[]>((acc, _d, i) => {
+    acc.push((acc[i - 1] ?? 0) + (durations[i - 1] ?? 0));
+    return acc;
+  }, []);
+  const sceneFor = (ms: number): number => {
+    let i = 0;
+    while (i < durations.length - 1 && ms >= starts[i + 1]) i++;
+    return i;
+  };
+  const totalMs = durations.reduce((a, d) => a + d, 0);
+  const totalFrames = Math.round((totalMs / 1000) * fps);
+  const counts = new Array<number>(durations.length).fill(0);
+  for (let f = 0; f < totalFrames; f++) {
+    counts[sceneFor(Math.round(f * frameMs))]++;
+  }
+  return counts;
+}
+
+/** Contiguous, balanced partition of scenes into ≤ `jobs` groups (min-max frames). */
+function partitionScenes(
+  counts: number[],
+  jobs: number
+): Array<{ from: number; to: number; frames: number[] }> {
+  jobs = Math.max(1, Math.min(jobs, counts.length));
+  const feasible = (cap: number): boolean => {
+    let groups = 1;
+    let cur = 0;
+    for (const c of counts) {
+      if (c > cap) return false;
+      if (cur + c > cap) {
+        groups++;
+        cur = c;
+      } else {
+        cur += c;
+      }
+    }
+    return groups <= jobs;
+  };
+  let lo = Math.max(...counts);
+  let hi = counts.reduce((a, c) => a + c, 0);
+  let cap = hi;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (feasible(mid)) {
+      cap = mid;
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  const groups: Array<{ from: number; to: number; frames: number[] }> = [];
+  let cur: number[] = [];
+  let sum = 0;
+  let start = 0;
+  counts.forEach((c, i) => {
+    if (sum + c > cap && cur.length) {
+      groups.push({ from: start, to: i - 1, frames: cur });
+      cur = [];
+      sum = 0;
+      start = i;
+    }
+    cur.push(c);
+    sum += c;
+  });
+  if (cur.length) {
+    groups.push({ from: start, to: counts.length - 1, frames: cur });
+  }
+  return groups;
+}
+
 // ─── Scroll animation helper ───────────────────────────────────────────────
 
 async function autoScroll(page: Page, durationMs: number): Promise<void> {
@@ -367,7 +584,7 @@ async function waitForReady(page: Page): Promise<void> {
 
 const server = new McpServer({
   name: "playwright-video",
-  version: "1.4.0",
+  version: "1.5.0",
 });
 
 // ─── Tool: html_to_video ───────────────────────────────────────────────────
@@ -1157,6 +1374,393 @@ server.tool(
         fs.rmSync(tempDir, { recursive: true, force: true });
       }
       scheduleIdleShutdown();
+    }
+  }
+);
+
+// ─── Tool: render_animated_html ─────────────────────────────────────────────
+
+server.tool(
+  "render_animated_html",
+  "Render animated HTML into a FRAME-EXACT video using Chrome's virtual clock " +
+    "(no real-time recording: zero dropped frames, deterministic timing, works " +
+    "for content of any complexity). Ideal for CSS/WAAPI-animated presentations. " +
+    "Scene-based pages can opt into parallel rendering by exposing " +
+    "window.__dur (array of per-scene ms durations) and window.__setScene(i); " +
+    "then total duration is derived from __dur and scenes are split across " +
+    "parallel workers. Pages WITHOUT that API free-run for duration_ms — fine " +
+    "for pure CSS/WAAPI animation, but rAF-driven timers are unreliable under " +
+    "virtual time (tie them to the scene API instead). Requires ffmpeg. " +
+    "Slower than real-time recording for short clips; much faster for long ones.",
+  {
+    html: z
+      .string()
+      .optional()
+      .describe(
+        "HTML string to render. Mutually exclusive with 'url'."
+      ),
+    url: z
+      .string()
+      .url()
+      .optional()
+      .describe(
+        "URL to render (file:// works). Mutually exclusive with 'html'."
+      ),
+    filename: z
+      .string()
+      .optional()
+      .describe(
+        "Output filename (without extension). Defaults to timestamped name."
+      ),
+    format: z
+      .enum(["mp4", "mkv"])
+      .optional()
+      .describe('Output container (both H.264). Default: "mp4".'),
+    fps: z
+      .number()
+      .int()
+      .min(10)
+      .max(60)
+      .optional()
+      .describe(
+        "Frames per second. Default: 30. Keep ≥24: below ~20 the per-frame " +
+          "time step spans multiple compositor ticks and CSS animations lag."
+      ),
+    duration_ms: z
+      .number()
+      .int()
+      .min(500)
+      .max(MAX_DURATION_MS)
+      .optional()
+      .describe(
+        "Total video duration. Required when the page has no scene API; " +
+          "when it has one, defaults to the sum of window.__dur."
+      ),
+    width: z
+      .number()
+      .int()
+      .min(320)
+      .max(3840)
+      .optional()
+      .describe("Viewport width in pixels. Default: 1920."),
+    height: z
+      .number()
+      .int()
+      .min(240)
+      .max(2160)
+      .optional()
+      .describe("Viewport height in pixels. Default: 1080."),
+    crf: z
+      .number()
+      .int()
+      .min(0)
+      .max(51)
+      .optional()
+      .describe("H.264 CRF quality (lower = better/larger). Default: 18."),
+    jobs: z
+      .number()
+      .int()
+      .min(1)
+      .max(32)
+      .optional()
+      .describe(
+        "Max parallel scene workers (scene-API pages only). " +
+          "Default: one per scene, capped at CPU cores - 2. " +
+          "The floor on wall-clock time is the longest single scene."
+      ),
+    inject_css: z
+      .string()
+      .optional()
+      .describe(
+        "CSS injected before load, e.g. to strip border-radius/box-shadow " +
+          "for clean full-bleed frames: \"#stage{border-radius:0!important}\"."
+      ),
+    dark_mode: z
+      .boolean()
+      .optional()
+      .describe("Emulate dark color scheme. Default: false."),
+  },
+  async (params) => {
+    const {
+      html,
+      url,
+      filename,
+      format = "mp4",
+      fps = 30,
+      duration_ms,
+      width = 1920,
+      height = 1080,
+      crf = 18,
+      jobs,
+      inject_css,
+      dark_mode = false,
+    } = params;
+
+    // ── Validate input ────────────────────────────────────────────
+    if (!html && !url) {
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: "Error: You must provide either 'html' or 'url'.",
+          },
+        ],
+        isError: true,
+      };
+    }
+    if (html && url) {
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: "Error: Provide either 'html' or 'url', not both.",
+          },
+        ],
+        isError: true,
+      };
+    }
+    if (!ffmpegAvailable) {
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text:
+              "Error: render_animated_html requires ffmpeg. Install with:\n" +
+              "  sudo apt install ffmpeg",
+          },
+        ],
+        isError: true,
+      };
+    }
+
+    ensureDir(OUTPUT_DIR);
+    const outName = filename
+      ? sanitizeFilename(filename)
+      : `render-${timestamp()}`;
+    const tempDir = path.join(OUTPUT_DIR, `.tmp-render-${timestamp()}`);
+    ensureDir(tempDir);
+
+    // 'html' input: write to a temp file and navigate — setContent waits on
+    // load events that never fire under a frozen clock.
+    let targetUrl = url!;
+    if (html) {
+      const htmlPath = path.join(tempDir, "input.html");
+      fs.writeFileSync(htmlPath, html);
+      targetUrl = pathToFileURL(htmlPath).href;
+    }
+
+    const frameMs = 1000 / fps;
+    const bootOpts = {
+      url: targetUrl,
+      width,
+      height,
+      darkMode: dark_mode,
+      injectCss: inject_css,
+    };
+
+    const openBrowsers: Browser[] = [];
+    try {
+      // ── Probe: detect the scene API and read durations ──────────
+      const probe = await bootVirtualPage(bootOpts);
+      const durations = probe.durations;
+      await probe.browser.close().catch(() => {});
+
+      if (!durations && !duration_ms) {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text:
+                "Error: the page exposes no scene API (window.__dur + " +
+                "window.__setScene), so 'duration_ms' is required.",
+            },
+          ],
+          isError: true,
+        };
+      }
+
+      // ── Plan the work: scene groups (parallel) or one free-run ──
+      // Worker contract: each group renders `frames[i]` frames per scene,
+      // stepping a CONTINUOUS frame counter across the group so the time
+      // grid matches the serial timeline exactly.
+      let groups: Array<{ from: number; to: number; frames: number[] }>;
+      let totalFrames: number;
+      if (durations) {
+        let counts = sceneFrameCounts(durations, fps);
+        if (duration_ms) {
+          // Trim to the requested duration: keep whole-timeline frame counts
+          // per scene, but stop once the cap is reached (drops later scenes).
+          let cap = Math.round((duration_ms / 1000) * fps);
+          counts = counts
+            .map((c) => {
+              const take = Math.min(c, cap);
+              cap -= take;
+              return take;
+            })
+            .filter((c) => c > 0);
+        }
+        totalFrames = counts.reduce((a, c) => a + c, 0);
+        const maxJobs =
+          jobs ?? Math.max(1, Math.min(counts.length, os.cpus().length - 2));
+        groups = partitionScenes(counts, maxJobs);
+        log(
+          `[render] ${counts.length} scenes → ${groups.length} workers, ` +
+            `${totalFrames} frames @ ${fps}fps (longest group ` +
+            `${Math.max(...groups.map((g) => g.frames.reduce((a, c) => a + c, 0)))} frames)`
+        );
+      } else {
+        totalFrames = Math.round((duration_ms! / 1000) * fps);
+        groups = [{ from: -1, to: -1, frames: [totalFrames] }]; // free-run
+        log(`[render] free-run: ${totalFrames} frames @ ${fps}fps`);
+      }
+
+      // ── Render each group to an H.264 .ts segment ────────────────
+      const segments: string[] = new Array(groups.length);
+      await runPool(groups.length, groups.length, async (gi) => {
+        const group = groups[gi];
+        const segPath = path.join(
+          tempDir,
+          `seg-${String(gi).padStart(2, "0")}.ts`
+        );
+        const vp = await bootVirtualPage(bootOpts);
+        openBrowsers.push(vp.browser);
+        let ff: ChildProcess | null = null;
+        try {
+          ff = spawn(
+            "ffmpeg",
+            [
+              "-y",
+              "-f", "image2pipe",
+              "-c:v", "png",
+              "-r", String(fps),
+              "-i", "-",
+              "-c:v", "libx264",
+              "-pix_fmt", "yuv420p",
+              "-crf", String(crf),
+              "-preset", "medium",
+              "-tune", "animation",
+              "-f", "mpegts",
+              segPath,
+            ],
+            { stdio: ["pipe", "ignore", "ignore"] }
+          );
+          const ffDone = new Promise<void>((resolve, reject) => {
+            ff!.on("error", reject);
+            ff!.on("close", (code) =>
+              code === 0
+                ? resolve()
+                : reject(new Error(`ffmpeg segment exit code ${code}`))
+            );
+          });
+
+          let vt = 0; // virtual ms consumed in this worker
+          let gf = 0; // continuous frame counter across the group
+          for (let s = 0; s < group.frames.length; s++) {
+            if (group.from >= 0) {
+              // Activate the scene: its entrance animations start NOW, exactly
+              // as they would when the serial timeline reaches this scene.
+              await vp.setScene(group.from + s);
+            }
+            const n = group.frames[s];
+            for (let j = 0; j < n; j++) {
+              const target = Math.round(gf * frameMs);
+              if (target > vt) {
+                await vp.advance(target - vt);
+                vt = target;
+              }
+              const buf = await vp.shot();
+              if (!ff.stdin!.write(buf)) {
+                await new Promise<void>((r) => ff!.stdin!.once("drain", () => r()));
+              }
+              gf++;
+            }
+            if (group.from >= 0) {
+              log(
+                `[render] worker ${gi}: scene ${group.from + s} done (${n} frames)`
+              );
+            }
+          }
+          ff.stdin!.end();
+          await ffDone;
+          segments[gi] = segPath;
+        } finally {
+          if (ff && ff.exitCode === null) ff.kill("SIGKILL");
+          await vp.browser.close().catch(() => {});
+        }
+      });
+
+      // ── Concatenate segments without re-encoding ─────────────────
+      const finalPath = path.join(OUTPUT_DIR, `${outName}.${format}`);
+      const concatListPath = path.join(tempDir, "concat.txt");
+      fs.writeFileSync(
+        concatListPath,
+        segments.map((p) => `file '${p}'`).join("\n") + "\n"
+      );
+      execFileSync(
+        "ffmpeg",
+        [
+          "-f", "concat",
+          "-safe", "0",
+          "-i", concatListPath,
+          "-c", "copy",
+          ...faststartArgs(format),
+          "-an",
+          "-y",
+          finalPath,
+        ],
+        { stdio: ["ignore", "ignore", "pipe"], timeout: 600000 }
+      );
+
+      const stats = fs.statSync(finalPath);
+      const sizeMB = (stats.size / (1024 * 1024)).toFixed(2);
+      const durS = totalFrames / fps;
+      log(`✓ Frame-exact render saved: ${finalPath} (${sizeMB} MB)`);
+
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: [
+              `✅ Frame-exact render complete!`,
+              ``,
+              `📁 File: ${finalPath}`,
+              `📐 Resolution: ${width}x${height} @ ${fps}fps`,
+              `🎞️  Frames: ${totalFrames} (${durS.toFixed(1)}s, frame-exact)`,
+              durations
+                ? `🎬 Scenes: ${groups.reduce((a, g) => a + g.frames.length, 0)}` +
+                  `${duration_ms && groups.reduce((a, g) => a + g.frames.length, 0) < durations.length ? ` of ${durations.length} (trimmed by duration_ms)` : ""}` +
+                  ` across ${groups.length} parallel worker(s)`
+                : `🎬 Mode: free-run (no scene API)`,
+              `💾 Size: ${sizeMB} MB`,
+              `📦 Format: ${format.toUpperCase()} (H.264, CRF ${crf})`,
+              dark_mode ? `🌙 Dark mode: enabled` : "",
+            ]
+              .filter(Boolean)
+              .join("\n"),
+          },
+        ],
+      };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      log(`✗ Render error: ${msg}`);
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: `Error rendering video: ${msg}`,
+          },
+        ],
+        isError: true,
+      };
+    } finally {
+      // Belt-and-braces: workers close their own browser; this catches leaks
+      // on error paths (e.g. runPool aborting other workers mid-flight).
+      for (const b of openBrowsers) {
+        if (b.isConnected()) await b.close().catch(() => {});
+      }
+      if (fs.existsSync(tempDir)) {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
     }
   }
 );
