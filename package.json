@@ -7,7 +7,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/YOUR_USER/playwright-mcp-server.git"
+    "url": "https://github.com/jvidal86/playwright-mcp-server.git"
   },
   "engines": {
     "node": ">=20.0.0"
