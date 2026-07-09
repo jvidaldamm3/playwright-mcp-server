@@ -262,12 +262,26 @@ function sanitizeFilename(name: string): string {
 }
 
 type FfmpegTune = "animation" | "stillimage" | "film";
+// Containers we can transcode the Playwright WebM into (all carry H.264).
+type VideoContainer = "mp4" | "mkv";
 
-/** Convert WebM to MP4 using ffmpeg — VAAPI hardware or libx264 software */
-function convertToMp4(webmPath: string, mp4Path: string, tune: FfmpegTune = "animation"): void {
+// `-movflags faststart` is a MOV/MP4-only muxer option — Matroska rejects it,
+// so it's only emitted for mp4 output.
+function faststartArgs(container: VideoContainer): string[] {
+  return container === "mp4" ? ["-movflags", "faststart"] : [];
+}
+
+/** Transcode the Playwright WebM into an H.264 file — VAAPI hardware or libx264 software */
+function convertVideo(
+  webmPath: string,
+  outPath: string,
+  container: VideoContainer,
+  tune: FfmpegTune = "animation"
+): void {
+  const label = container.toUpperCase();
   if (vaapiAvailable) {
     try {
-      log(`Converting to MP4 (VAAPI hardware): ${mp4Path}`);
+      log(`Converting to ${label} (VAAPI hardware): ${outPath}`);
       execFileSync("ffmpeg", [
         "-vaapi_device", VAAPI_DEVICE,
         "-i", webmPath,
@@ -278,9 +292,9 @@ function convertToMp4(webmPath: string, mp4Path: string, tune: FfmpegTune = "ani
         "-qp", "21",
         "-rc_mode", "CQP",
         "-an",                  // no audio (Playwright has none)
-        "-movflags", "faststart",
+        ...faststartArgs(container),
         "-y",
-        mp4Path,
+        outPath,
       ], {
         stdio: ["ignore", "ignore", "pipe"],
         timeout: 120000,
@@ -293,7 +307,7 @@ function convertToMp4(webmPath: string, mp4Path: string, tune: FfmpegTune = "ani
   }
 
   // Software fallback — libx264, optimized for text/slides
-  log(`Converting to MP4 (software): ${mp4Path}`);
+  log(`Converting to ${label} (software): ${outPath}`);
   execFileSync("ffmpeg", [
     "-i", webmPath,
     "-c:v", "libx264",
@@ -303,10 +317,10 @@ function convertToMp4(webmPath: string, mp4Path: string, tune: FfmpegTune = "ani
     "-crf", "21",
     "-bf", "3",
     "-an",                    // no audio
-    "-movflags", "faststart",
+    ...faststartArgs(container),
     "-pix_fmt", "yuv420p",    // maximum compatibility
     "-y",
-    mp4Path,
+    outPath,
   ], {
     stdio: ["ignore", "ignore", "pipe"],
     timeout: 120000,
@@ -353,7 +367,7 @@ async function waitForReady(page: Page): Promise<void> {
 
 const server = new McpServer({
   name: "playwright-video",
-  version: "1.3.0",
+  version: "1.4.0",
 });
 
 // ─── Tool: html_to_video ───────────────────────────────────────────────────
@@ -385,10 +399,11 @@ server.tool(
         "Output filename (without extension). Defaults to timestamped name."
       ),
     format: z
-      .enum(["mp4", "webm"])
+      .enum(["mp4", "mkv", "webm"])
       .optional()
       .describe(
-        `Output format. "mp4" (default, requires ffmpeg) or "webm" (native).`
+        `Output format. "mp4" (default) and "mkv" require ffmpeg (both H.264); ` +
+          `"webm" is native (VP8). Note: MKV is not playable in browser <video> tags.`
       ),
     width: z
       .number()
@@ -475,13 +490,13 @@ server.tool(
         isError: true,
       };
     }
-    if (format === "mp4" && !ffmpegAvailable) {
+    if ((format === "mp4" || format === "mkv") && !ffmpegAvailable) {
       return {
         content: [
           {
             type: "text" as const,
             text:
-              'Error: MP4 format requires ffmpeg. Install it with:\n' +
+              `Error: ${format.toUpperCase()} format requires ffmpeg. Install it with:\n` +
               '  sudo apt install ffmpeg\n' +
               'Or use format: "webm" instead.',
           },
@@ -552,18 +567,18 @@ server.tool(
       const webmPath = path.join(OUTPUT_DIR, `${outName}.webm`);
       await video.saveAs(webmPath);
 
-      // ── Convert to MP4 if requested ───────────────────────────
+      // ── Transcode to H.264 (mp4/mkv) if requested ─────────────
       let finalPath = webmPath;
       let finalFormat = "WebM (VP8)";
 
-      if (format === "mp4") {
-        const mp4Path = path.join(OUTPUT_DIR, `${outName}.mp4`);
+      if (format === "mp4" || format === "mkv") {
+        const outPath = path.join(OUTPUT_DIR, `${outName}.${format}`);
         try {
-          convertToMp4(webmPath, mp4Path, ffmpeg_tune);
+          convertVideo(webmPath, outPath, format, ffmpeg_tune);
           // Remove the intermediate WebM
           fs.unlinkSync(webmPath);
-          finalPath = mp4Path;
-          finalFormat = "MP4 (H.264/AAC)";
+          finalPath = outPath;
+          finalFormat = `${format.toUpperCase()} (H.264)`;
         } catch (convErr: unknown) {
           const convMsg =
             convErr instanceof Error ? convErr.message : String(convErr);
@@ -910,9 +925,9 @@ server.tool(
         `Viewport height in pixels. Default: ${DEFAULT_HEIGHT} (screen height)`
       ),
     format: z
-      .enum(["mp4", "webm"])
+      .enum(["mp4", "mkv", "webm"])
       .optional()
-      .describe('Output format. "mp4" (default) or "webm".'),
+      .describe('Output format. "mp4" (default), "mkv" (both H.264), or "webm" (VP9).'),
     filename: z
       .string()
       .optional()
@@ -1060,8 +1075,7 @@ server.tool(
         .join("\n");
       fs.writeFileSync(concatListPath, concatContent);
 
-      const ext = format === "webm" ? "webm" : "mp4";
-      const finalPath = path.join(OUTPUT_DIR, `${outName}.${ext}`);
+      const finalPath = path.join(OUTPUT_DIR, `${outName}.${format}`);
 
       if (format === "webm") {
         execFileSync("ffmpeg", [
@@ -1079,13 +1093,14 @@ server.tool(
           timeout: 600000,
         });
       } else {
-        // MP4: re-mux without re-encoding (clips are already H.264)
+        // MP4/MKV: re-mux without re-encoding (clips are already H.264).
+        // +faststart is a MOV/MP4-only muxer option — omit it for Matroska.
         execFileSync("ffmpeg", [
           "-f", "concat",
           "-safe", "0",
           "-i", concatListPath,
           "-c", "copy",
-          "-movflags", "+faststart",
+          ...(format === "mp4" ? ["-movflags", "+faststart"] : []),
           "-an",
           "-y",
           finalPath,

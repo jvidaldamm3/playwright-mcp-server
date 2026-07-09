@@ -103,7 +103,7 @@ VAAPI-accelerated when available) at the host's screen resolution.
 | `html`             | string  | —          | HTML string to render (mutually exclusive w/ `url`)|
 | `url`              | string  | —          | URL to navigate to (mutually exclusive w/ `html`)  |
 | `filename`         | string  | auto       | Output filename (no extension)                     |
-| `format`           | enum    | `mp4`      | `mp4` (needs ffmpeg) or `webm` (native)            |
+| `format`           | enum    | `mp4`      | `mp4` / `mkv` (H.264, need ffmpeg) or `webm` (native VP8) |
 | `width`            | number  | screen w   | Viewport width (320–3840)                          |
 | `height`           | number  | screen h   | Viewport height (240–2160)                         |
 | `duration_ms`      | number  | 5000       | Recording duration (1000–`MAX_DURATION_MS`)        |
@@ -139,7 +139,7 @@ across CPU cores** and concatenated. Requires ffmpeg.
 | ------------------ | ------ | ------------ | ---------------------------------------------- |
 | `slides`           | array  | —            | `[{ url, duration_s }, …]` (ordered)           |
 | `width` / `height` | number | screen       | Viewport size                                  |
-| `format`           | enum   | `mp4`        | `mp4` or `webm`                                |
+| `format`           | enum   | `mp4`        | `mp4` / `mkv` (H.264) or `webm` (VP9)          |
 | `filename`         | string | auto         | Output filename (no extension)                 |
 | `dark_mode`        | boolean| false        | Emulate dark color scheme                      |
 | `wait_for_selector`| string | —            | CSS selector to wait for on each slide         |
@@ -197,12 +197,16 @@ height:100vh;background:#1a1a2e;color:white;font-family:sans-serif'>
 
 ## Encoding
 
-- **MP4 (VAAPI)** — when `VAAPI_DEVICE` exists and ffmpeg has `h264_vaapi`:
+- **MP4 / MKV (VAAPI)** — when `VAAPI_DEVICE` exists and ffmpeg has `h264_vaapi`:
   hardware-encoded on the GPU (`High` profile, `bf=3`, CQP `qp=21`). Minimal CPU.
-- **MP4 (software fallback)** — `libx264`, `preset slow`, `CRF 21`, auto-threaded
-  across all cores, tuned per `ffmpeg_tune`.
+- **MP4 / MKV (software fallback)** — `libx264`, `preset slow`, `CRF 21`,
+  auto-threaded across all cores, tuned per `ffmpeg_tune`.
 - **WebM** — native Playwright VP8 (video) / VP9 (slideshow), no ffmpeg needed
   for `html_to_video`.
+
+`mp4` and `mkv` carry the same H.264 stream — same encode, different container.
+MKV is handy for archival/editing (VLC, editors); prefer **MP4** for anything
+embedded in a browser `<video>` tag, since MKV isn't natively web-playable.
 
 ## Useful Commands
 
